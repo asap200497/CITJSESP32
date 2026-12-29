@@ -4,6 +4,7 @@ idf_component_register(
       "SecurityLab.cpp"
       "citjs_protocol.c"
       "citjs_storage.c"
+      "citjs_crypto.c"
     INCLUDE_DIRS "."
     REQUIRES
         esp_hw_support

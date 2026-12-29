@@ -8,6 +8,7 @@
 #include "esp_timer.h"
 #include "psa/crypto.h"
 #include "citjs_storage.h"
+#include "citjs_crypto.h"
 
 static const char *TAG = "SECURITY";
 
@@ -60,6 +61,22 @@ extern "C" void app_main(void)
     fflush(stdout);
 
     ESP_ERROR_CHECK(citjs_storage_init());
+
+
+
+    psa_status_t crypto_status = citjs_crypto_init();
+
+    if (crypto_status != PSA_SUCCESS) {
+
+        ESP_LOGE(
+            TAG,
+            "Crypto initialization failed: %ld",
+            (long)crypto_status
+        );
+
+        return;
+    }
+
     
     ble_service_init();
 
