@@ -2,6 +2,7 @@ idf_component_register(
     SRCS 
       "ble_service.c" 
       "SecurityLab.cpp"
+      "citjs_protocol.c"
     INCLUDE_DIRS "."
     REQUIRES
         esp_hw_support
