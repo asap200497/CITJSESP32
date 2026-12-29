@@ -1,3 +1,4 @@
+ 
 #ifndef CITJS_PROTOCOL_H
 #define CITJS_PROTOCOL_H
 
@@ -18,7 +19,7 @@ extern "C" {
 #define CITJS_CMD_GET_INFO      0x02
 #define CITJS_CMD_GET_STATUS    0x03
 
-// Status codes
+// Response status
 
 #define CITJS_OK                0x00
 #define CITJS_ERR_VERSION       0x01
@@ -27,14 +28,32 @@ extern "C" {
 #define CITJS_ERR_INTERNAL      0x04
 #define CITJS_ERR_UNAUTHORIZED  0x05
 
-typedef struct
-{
+// Hardware types
+
+#define CITJS_HW_ESP32S3        0x01
+
+// Provisioning status
+
+#define CITJS_NOT_PROVISIONED   0x00
+#define CITJS_PROVISIONED       0x01
+#define CITJS_PROVISION_UNKNOWN 0xFF
+
+// GET_INFO payload
+
+#define CITJS_INFO_SIZE         40
+#define CITJS_INFO_HW_OFFSET    0
+#define CITJS_INFO_MAC_OFFSET   1
+#define CITJS_INFO_FW_OFFSET    7
+#define CITJS_INFO_FW_SIZE      32
+#define CITJS_INFO_PROV_OFFSET  39
+
+typedef struct {
+
     uint8_t version;
     uint8_t command;
     uint16_t request_id;
     uint8_t status;
     uint16_t payload_length;
-
     const uint8_t *payload;
 
 } citjs_packet_t;

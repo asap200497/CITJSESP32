@@ -11,4 +11,7 @@ idf_component_register(
         esp_timer
         bt
         nvs_flash
+        esp_app_format
+        esp_hw_support
+        
 )
