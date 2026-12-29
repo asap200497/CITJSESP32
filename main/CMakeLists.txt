@@ -3,6 +3,7 @@ idf_component_register(
       "ble_service.c" 
       "SecurityLab.cpp"
       "citjs_protocol.c"
+      "citjs_storage.c"
     INCLUDE_DIRS "."
     REQUIRES
         esp_hw_support
@@ -13,5 +14,6 @@ idf_component_register(
         nvs_flash
         esp_app_format
         esp_hw_support
+        esp_timer
         
 )

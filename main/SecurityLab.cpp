@@ -7,6 +7,7 @@
 #include "esp_log.h"
 #include "esp_timer.h"
 #include "psa/crypto.h"
+#include "citjs_storage.h"
 
 static const char *TAG = "SECURITY";
 
@@ -57,6 +58,9 @@ extern "C" void app_main(void)
 
     printf("\n>>> BEFORE BLE INIT <<<\n");
     fflush(stdout);
+
+    ESP_ERROR_CHECK(citjs_storage_init());
+    
     ble_service_init();
 
     printf("\n>>> AFTER BLE INIT <<<\n");

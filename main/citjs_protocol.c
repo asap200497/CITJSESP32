@@ -1,9 +1,9 @@
 
 
 #include "citjs_protocol.h"
-
+#include "esp_timer.h"
 #include <string.h>
-
+#include "citjs_storage.h"
 #include "esp_mac.h"
 #include "esp_app_desc.h"
 #include "esp_log.h"
@@ -32,6 +32,18 @@ static void write_u16(
     buffer[0] = (uint8_t)(value >> 8);
     buffer[1] = (uint8_t)(value & 0xFF);
 }
+
+static void write_u32(
+    uint8_t *buffer,
+    uint32_t value
+)
+{
+    buffer[0] = (uint8_t)(value >> 24);
+    buffer[1] = (uint8_t)(value >> 16);
+    buffer[2] = (uint8_t)(value >> 8);
+    buffer[3] = (uint8_t)(value & 0xFF);
+}
+
 
 // ==========================================
 // BUILD RESPONSE
@@ -125,11 +137,23 @@ static int get_device_info(uint8_t *buffer)
         )
     );
 
-    // Provisioning status
-    // Actual persistent state not implemented yet.
 
-    buffer[CITJS_INFO_PROV_OFFSET] =
-        CITJS_PROVISION_UNKNOWN;
+    citjs_config_t config;
+
+    esp_err_t storage_err =
+        citjs_storage_load(&config);
+
+    if (storage_err == ESP_OK) {
+            buffer[CITJS_INFO_PROV_OFFSET] =
+                config.provisioned
+                    ? CITJS_PROVISIONED
+                    : CITJS_NOT_PROVISIONED;
+
+    } else {
+
+        buffer[CITJS_INFO_PROV_OFFSET] =
+                CITJS_PROVISION_UNKNOWN;
+    }
 
     ESP_LOGI(
         TAG,
@@ -150,6 +174,61 @@ static int get_device_info(uint8_t *buffer)
 
     return CITJS_INFO_SIZE;
 }
+
+       // ==========================================
+        // GET DEVICE STATUS
+        // ==========================================
+
+        static int get_device_status(uint8_t *buffer)
+        {
+            memset(buffer, 0, CITJS_STATUS_SIZE);
+
+            // Lock state
+            // Physical lock sensor not integrated yet.
+
+            buffer[CITJS_STATUS_LOCK_OFFSET] =
+                CITJS_LOCK_UNKNOWN;
+
+            // Battery voltage in millivolts
+            // ADC monitoring not implemented yet.
+
+            write_u16(
+                &buffer[CITJS_STATUS_BATTERY_OFFSET],
+                CITJS_UNKNOWN_U16
+            );
+
+            // Actual device uptime in seconds
+
+            uint32_t uptime =
+                (uint32_t)(esp_timer_get_time() / 1000000ULL);
+
+            write_u32(
+                &buffer[CITJS_STATUS_UPTIME_OFFSET],
+                uptime
+            );
+
+            // Failed authentication attempts
+            // Authentication state not integrated yet.
+
+            buffer[CITJS_STATUS_ATTEMPTS_OFFSET] =
+                CITJS_UNKNOWN_U8;
+
+            // Remaining lockout time in seconds
+
+            write_u32(
+                &buffer[CITJS_STATUS_LOCKOUT_OFFSET],
+                CITJS_UNKNOWN_U32
+            );
+
+            ESP_LOGI(
+                TAG,
+                "GET_STATUS: uptime=%lu seconds",
+                (unsigned long)uptime
+            );
+
+            return CITJS_STATUS_SIZE;
+        }
+
 
 // ==========================================
 // PROCESS PACKET
@@ -186,6 +265,8 @@ int citjs_process_packet(
     uint16_t response_length = 0;
 
     uint8_t info_buffer[CITJS_INFO_SIZE];
+
+    uint8_t status_buffer[CITJS_STATUS_SIZE];
 
     if (version != CITJS_PROTOCOL_VERSION) {
 
@@ -247,6 +328,32 @@ int citjs_process_packet(
 
                 break;
 
+
+            // ==============================
+            // GET_STATUS
+            // ==============================
+
+            case CITJS_CMD_GET_STATUS:
+
+                if (payload_length != 0) {
+
+                    status = CITJS_ERR_LENGTH;
+                    break;
+                }
+
+                if (get_device_status(status_buffer) < 0) {
+
+                    status = CITJS_ERR_INTERNAL;
+                    break;
+                }
+
+                payload = status_buffer;
+
+                response_length = CITJS_STATUS_SIZE;
+
+                break;
+
+
             // ==============================
             // UNKNOWN COMMAND
             // ==============================
@@ -268,4 +375,7 @@ int citjs_process_packet(
         response,
         response_capacity
     );
+
+ 
+
 }

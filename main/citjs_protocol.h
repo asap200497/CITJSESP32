@@ -47,6 +47,30 @@ extern "C" {
 #define CITJS_INFO_FW_SIZE      32
 #define CITJS_INFO_PROV_OFFSET  39
 
+
+// Lock states
+
+#define CITJS_LOCK_CLOSED       0x00
+#define CITJS_LOCK_OPEN         0x01
+#define CITJS_LOCK_BLOCKED      0x02
+#define CITJS_LOCK_UNKNOWN      0xFF
+
+// Unavailable values
+
+#define CITJS_UNKNOWN_U8        0xFF
+#define CITJS_UNKNOWN_U16       0xFFFF
+#define CITJS_UNKNOWN_U32       0xFFFFFFFFUL
+
+// GET_STATUS payload
+
+#define CITJS_STATUS_SIZE           12
+
+#define CITJS_STATUS_LOCK_OFFSET     0
+#define CITJS_STATUS_BATTERY_OFFSET  1
+#define CITJS_STATUS_UPTIME_OFFSET   3
+#define CITJS_STATUS_ATTEMPTS_OFFSET 7
+#define CITJS_STATUS_LOCKOUT_OFFSET  8
+
 typedef struct {
 
     uint8_t version;
