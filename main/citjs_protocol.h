@@ -18,6 +18,8 @@ extern "C" {
 #define CITJS_CMD_PING          0x01
 #define CITJS_CMD_GET_INFO      0x02
 #define CITJS_CMD_GET_STATUS    0x03
+#define CITJS_CMD_GET_PUBLIC_KEY  0x04
+
 
 // Response status
 

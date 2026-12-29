@@ -7,6 +7,8 @@
 #include "esp_mac.h"
 #include "esp_app_desc.h"
 #include "esp_log.h"
+#include "citjs_crypto.h"
+
 
 static const char *TAG = "CITJS_PROTOCOL";
 
@@ -249,6 +251,10 @@ int citjs_process_packet(
         return -1;
     }
 
+    uint8_t public_key_buffer[CITJS_PUBLIC_KEY_SIZE];
+
+    size_t public_key_length = 0;
+
     uint8_t version = request[0];
     uint8_t command = request[1];
 
@@ -353,6 +359,35 @@ int citjs_process_packet(
 
                 break;
 
+            case CITJS_CMD_GET_PUBLIC_KEY:
+            {
+                if (payload_length != 0) {
+
+                    status = CITJS_ERR_LENGTH;
+                    break;
+                }
+
+                psa_status_t crypto_status =
+                    citjs_crypto_get_public_key(
+                        public_key_buffer,
+                        sizeof(public_key_buffer),
+                        &public_key_length
+                    );
+
+                if (crypto_status != PSA_SUCCESS ||
+                    public_key_length != CITJS_PUBLIC_KEY_SIZE ||
+                    public_key_buffer[0] != 0x04) {
+
+                    status = CITJS_ERR_INTERNAL;
+                    break;
+                }
+
+                payload = public_key_buffer;
+
+                response_length = (uint16_t)public_key_length;
+
+                break;
+            }
 
             // ==============================
             // UNKNOWN COMMAND
