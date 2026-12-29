@@ -1,0 +1,75 @@
+# ==========================================
+# ESP-IDF build artifacts
+# ==========================================
+build/
+build_*/
+cmake-build-*/
+dist/
+
+# ==========================================
+# ESP-IDF configuration backups
+# ==========================================
+sdkconfig.old
+sdkconfig.*.old
+
+# ==========================================
+# ESP-IDF managed components
+# ==========================================
+managed_components/
+
+# ==========================================
+# Compiled binaries and debug files
+# ==========================================
+*.o
+*.a
+*.elf
+*.bin
+*.map
+*.hex
+*.uf2
+*.dmp
+
+# ==========================================
+# Python
+# ==========================================
+venv/
+.venv/
+__pycache__/
+*.pyc
+*.pyo
+
+# ==========================================
+# VS Code local files
+# ==========================================
+.vscode/ipch/
+.vscode/.browse.VC.db*
+.vscode/settings.json
+.vscode/c_cpp_properties.json
+
+# ==========================================
+# Temporary files and logs
+# ==========================================
+*.log
+*.tmp
+*.bak
+*.swp
+*~
+
+# ==========================================
+# Operating system files
+# ==========================================
+.DS_Store
+Thumbs.db
+
+# ==========================================
+# Security - private keys and secrets
+# ==========================================
+.env
+.env.*
+!.env.example
+secrets/
+private_keys/
+*.pem
+*.key
+*.p12
+*.pfx

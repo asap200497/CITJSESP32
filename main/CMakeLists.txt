@@ -1,0 +1,13 @@
+idf_component_register(
+    SRCS 
+      "ble_service.c" 
+      "SecurityLab.cpp"
+    INCLUDE_DIRS "."
+    REQUIRES
+        esp_hw_support
+        bootloader_support
+        mbedtls
+        esp_timer
+        bt
+        nvs_flash
+)
