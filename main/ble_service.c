@@ -6,6 +6,8 @@
 #include "esp_err.h"
 #include "nvs_flash.h"
 #include "citjs_protocol.h"
+#include "citjs_crypto.h"
+#include "host/ble_att.h"
 
 #include "nimble/nimble_port.h"
 #include "nimble/nimble_port_freertos.h"
@@ -86,6 +88,13 @@ static int ble_send_response(
     if (!notifications_enabled)
     {
         ESP_LOGW(TAG, "Notifications not enabled");
+        return BLE_HS_EINVAL;
+    }
+
+    uint16_t mtu = ble_att_mtu(connection_handle);
+
+    if (mtu < 3 || length > mtu - 3) {
+        ESP_LOGW(TAG, "Response exceeds negotiated ATT MTU: %u", mtu);
         return BLE_HS_EINVAL;
     }
 
@@ -172,6 +181,15 @@ static int command_access_cb(
 
     ESP_LOG_BUFFER_HEX(TAG, request, length);
 
+    // The signed hello is 174 bytes including the 7-byte header.
+    if (request[0] == CITJS_PROTOCOL_VERSION &&
+        request[1] == CITJS_CMD_PROVISION_BEGIN &&
+        ble_att_mtu(conn_handle) <
+            CITJS_HEADER_SIZE + CITJS_PROVISION_HELLO_SIZE + 3) {
+        ESP_LOGW(TAG, "PROVISION_BEGIN requires ATT MTU >= 177");
+        return BLE_ATT_ERR_INVALID_ATTR_VALUE_LEN;
+    }
+
     int response_length = citjs_process_packet(
         request,
         length,
@@ -193,6 +211,11 @@ static int command_access_cb(
 
     if (rc != 0)
     {
+        // If a successful hello could not be sent, discard its key.
+        if (response[1] == CITJS_CMD_PROVISION_BEGIN &&
+            response[4] == CITJS_OK)
+            (void)citjs_crypto_provision_abort();
+
         return BLE_ATT_ERR_UNLIKELY;
     }
 
@@ -274,6 +297,8 @@ static int ble_gap_event(
             }
             else
             {
+                (void)citjs_crypto_provision_abort();
+
                 connection_handle =
                     event->connect.conn_handle;
 
@@ -291,6 +316,8 @@ static int ble_gap_event(
             ESP_LOGI(TAG,
                 "Device disconnected, reason=%d",
                 event->disconnect.reason);
+
+            (void)citjs_crypto_provision_abort();
 
             connection_handle =
                 BLE_HS_CONN_HANDLE_NONE;
@@ -315,6 +342,9 @@ static int ble_gap_event(
             {
                 notifications_enabled =
                     event->subscribe.cur_notify;
+
+                if (!notifications_enabled)
+                    (void)citjs_crypto_provision_abort();
 
                 ESP_LOGI(TAG,
                     "Response notifications: %s",
@@ -448,6 +478,7 @@ static void ble_on_sync(void)
 
 static void ble_on_reset(int reason)
 {
+    (void)citjs_crypto_provision_abort();
     connection_handle = BLE_HS_CONN_HANDLE_NONE;
     notifications_enabled = false;
 

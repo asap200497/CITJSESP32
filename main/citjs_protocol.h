@@ -11,7 +11,7 @@ extern "C" {
 
 #define CITJS_PROTOCOL_VERSION  0x01
 #define CITJS_HEADER_SIZE       7
-#define CITJS_MAX_PACKET_SIZE   128
+#define CITJS_MAX_PACKET_SIZE   244
 
 // Commands
 
@@ -19,7 +19,10 @@ extern "C" {
 #define CITJS_CMD_GET_INFO      0x02
 #define CITJS_CMD_GET_STATUS    0x03
 #define CITJS_CMD_GET_PUBLIC_KEY  0x04
-
+#define CITJS_CMD_AUTHENTICATE_DEVICE  0x05
+#define CITJS_CMD_PROVISION_BEGIN       0x06
+#define CITJS_CMD_PROVISION_ABORT       0x07
+#define CITJS_CMD_PROVISION_CONFIRM     0x08
 
 // Response status
 
@@ -29,6 +32,7 @@ extern "C" {
 #define CITJS_ERR_LENGTH        0x03
 #define CITJS_ERR_INTERNAL      0x04
 #define CITJS_ERR_UNAUTHORIZED  0x05
+#define CITJS_ERR_BUSY          0x06
 
 // Hardware types
 

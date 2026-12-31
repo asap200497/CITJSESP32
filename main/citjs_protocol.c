@@ -255,6 +255,14 @@ int citjs_process_packet(
 
     size_t public_key_length = 0;
 
+
+    uint8_t provision_buffer[CITJS_PROVISION_HELLO_SIZE];
+
+    uint8_t signature_buffer[CITJS_SIGNATURE_SIZE];
+
+    size_t signature_length = 0;
+
+
     uint8_t version = request[0];
     uint8_t command = request[1];
 
@@ -388,6 +396,129 @@ int citjs_process_packet(
 
                 break;
             }
+
+
+// ==============================
+// AUTHENTICATE_DEVICE
+// ==============================
+
+            case CITJS_CMD_AUTHENTICATE_DEVICE:
+            {
+                if (payload_length != CITJS_CHALLENGE_SIZE) {
+
+                    status = CITJS_ERR_LENGTH;
+                    break;
+                }
+
+                const uint8_t *challenge =
+                    &request[CITJS_HEADER_SIZE];
+
+                psa_status_t crypto_status =
+                    citjs_crypto_sign_challenge(
+                        challenge,
+                        payload_length,
+                        signature_buffer,
+                        sizeof(signature_buffer),
+                        &signature_length
+                    );
+
+                if (crypto_status != PSA_SUCCESS ||
+                    signature_length != CITJS_SIGNATURE_SIZE) {
+
+                    status = CITJS_ERR_INTERNAL;
+                    break;
+                }
+
+                payload = signature_buffer;
+
+                response_length = (uint16_t)signature_length;
+
+                break;
+            }
+
+
+            case CITJS_CMD_PROVISION_BEGIN:
+            {
+                if (payload_length != 0) {
+                    status = CITJS_ERR_LENGTH;
+                    break;
+                }
+
+                if (response_capacity <
+                    CITJS_HEADER_SIZE + CITJS_PROVISION_HELLO_SIZE) {
+                    status = CITJS_ERR_INTERNAL;
+                    break;
+                }
+
+                uint8_t mac[CITJS_PROVISION_MAC_SIZE];
+
+                if (esp_efuse_mac_get_default(mac) != ESP_OK) {
+                    status = CITJS_ERR_INTERNAL;
+                    break;
+                }
+
+                size_t hello_length = 0;
+                psa_status_t rc = citjs_crypto_provision_begin(
+                    mac,
+                    provision_buffer,
+                    sizeof(provision_buffer),
+                    &hello_length
+                );
+
+                if (rc == PSA_ERROR_ALREADY_EXISTS) {
+                    status = CITJS_ERR_BUSY;
+                    break;
+                }
+
+                if (rc != PSA_SUCCESS ||
+                    hello_length != CITJS_PROVISION_HELLO_SIZE) {
+                    if (rc == PSA_SUCCESS)
+                        (void)citjs_crypto_provision_abort();
+
+                    status = CITJS_ERR_INTERNAL;
+                    break;
+                }
+
+                payload = provision_buffer;
+                response_length = (uint16_t)hello_length;
+                break;
+            }
+
+            case CITJS_CMD_PROVISION_CONFIRM:
+            {
+                if (payload_length != CITJS_PROVISION_SERVER_SIZE) {
+                    status = CITJS_ERR_LENGTH;
+                    (void)citjs_crypto_provision_abort();
+                    break;
+                }
+                if (response_capacity < CITJS_HEADER_SIZE + CITJS_PROVISION_PROOF_SIZE) {
+                    status = CITJS_ERR_INTERNAL;
+                    (void)citjs_crypto_provision_abort();
+                    break;
+                }
+                size_t proof_length = 0;
+                psa_status_t rc = citjs_crypto_provision_confirm(
+                    request + CITJS_HEADER_SIZE, payload_length,
+                    provision_buffer, sizeof(provision_buffer), &proof_length);
+                if (rc != PSA_SUCCESS || proof_length != CITJS_PROVISION_PROOF_SIZE) {
+                    status = CITJS_ERR_UNAUTHORIZED;
+                    break;
+                }
+                payload = provision_buffer;
+                response_length = (uint16_t)proof_length;
+                break;
+            }
+
+            case CITJS_CMD_PROVISION_ABORT:
+                if (payload_length != 0) {
+                    status = CITJS_ERR_LENGTH;
+                    break;
+                }
+
+                if (citjs_crypto_provision_abort() != PSA_SUCCESS)
+                    status = CITJS_ERR_INTERNAL;
+
+                break;
 
             // ==============================
             // UNKNOWN COMMAND
