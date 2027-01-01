@@ -30,6 +30,22 @@ typedef struct {
 
 } citjs_config_t;
 
+// Separate journal: preserve the existing 80-byte v1 configuration.
+#define CITJS_INSTALL_FORMAT 1u
+#define CITJS_INSTALL_INTENT 1u
+#define CITJS_INSTALL_STAGED 2u
+#define CITJS_BDK_ID_SIZE 16u
+
+typedef struct {
+    uint32_t format;
+    uint32_t key_version;
+    uint8_t bdk_id[CITJS_BDK_ID_SIZE];
+    uint32_t phase;
+} citjs_install_record_t;
+
+esp_err_t citjs_storage_install_load(citjs_install_record_t *record, bool *found);
+esp_err_t citjs_storage_install_save(const citjs_install_record_t *record);
+
 // Initialize persistent storage
 
 esp_err_t citjs_storage_init(void);

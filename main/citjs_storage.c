@@ -302,3 +302,56 @@ esp_err_t citjs_storage_init(void)
 
     return ESP_OK;
 }
+
+// The journal contains public metadata only; the key lives in PSA storage.
+// Commit intent BEFORE importing any persistent key. Never erase on error.
+#define STORAGE_INSTALL_KEY "op_install"
+_Static_assert(sizeof(citjs_install_record_t) == 28, "Unexpected install record size");
+
+static bool validate_install(const citjs_install_record_t *r)
+{
+    return r && r->format == CITJS_INSTALL_FORMAT && r->key_version == 1 &&
+        (r->phase == CITJS_INSTALL_INTENT || r->phase == CITJS_INSTALL_STAGED);
+}
+
+esp_err_t citjs_storage_install_load(citjs_install_record_t *record, bool *found)
+{
+    if (!record || !found) return ESP_ERR_INVALID_ARG;
+    *found = false;
+    memset(record, 0, sizeof(*record));
+    nvs_handle_t handle;
+    esp_err_t err = nvs_open(STORAGE_NAMESPACE, NVS_READONLY, &handle);
+    if (err != ESP_OK) return err;
+    size_t len = sizeof(*record);
+    err = nvs_get_blob(handle, STORAGE_INSTALL_KEY, record, &len);
+    nvs_close(handle);
+    if (err == ESP_ERR_NVS_NOT_FOUND) return ESP_OK;
+    if (err != ESP_OK) return err;
+    if (len != sizeof(*record) || !validate_install(record))
+        return ESP_ERR_INVALID_STATE;
+    *found = true;
+    return ESP_OK;
+}
+
+esp_err_t citjs_storage_install_save(const citjs_install_record_t *record)
+{
+    if (!validate_install(record)) return ESP_ERR_INVALID_ARG;
+    citjs_install_record_t existing;
+    bool found;
+    esp_err_t err = citjs_storage_install_load(&existing, &found);
+    if (err != ESP_OK) return err;
+    if ((!found && record->phase != CITJS_INSTALL_INTENT) ||
+        (found && (existing.key_version != record->key_version ||
+            memcmp(existing.bdk_id, record->bdk_id, CITJS_BDK_ID_SIZE) != 0 ||
+            record->phase < existing.phase)))
+        return ESP_ERR_INVALID_STATE;
+    if (found && existing.phase == record->phase) return ESP_OK;
+
+    nvs_handle_t handle;
+    err = nvs_open(STORAGE_NAMESPACE, NVS_READWRITE, &handle);
+    if (err != ESP_OK) return err;
+    err = nvs_set_blob(handle, STORAGE_INSTALL_KEY, record, sizeof(*record));
+    if (err == ESP_OK) err = nvs_commit(handle);
+    nvs_close(handle);
+    return err;
+}

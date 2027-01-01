@@ -146,10 +146,15 @@ static int get_device_info(uint8_t *buffer)
         citjs_storage_load(&config);
 
     if (storage_err == ESP_OK) {
-            buffer[CITJS_INFO_PROV_OFFSET] =
-                config.provisioned
-                    ? CITJS_PROVISIONED
-                    : CITJS_NOT_PROVISIONED;
+            citjs_install_record_t record;
+        bool found = false;
+        if (citjs_storage_install_load(&record, &found) != ESP_OK) {
+            buffer[CITJS_INFO_PROV_OFFSET] = CITJS_PROVISION_UNKNOWN;
+        } else {
+            buffer[CITJS_INFO_PROV_OFFSET] = config.provisioned
+                ? CITJS_PROVISIONED
+                : found ? CITJS_INSTALLATION_PENDING : CITJS_NOT_PROVISIONED;
+        }
 
     } else {
 
@@ -533,6 +538,34 @@ int citjs_process_packet(
                 }
                 payload = provision_buffer;
                 response_length = (uint16_t)ack_length;
+                break;
+            }
+
+            case CITJS_CMD_PROVISION_INSTALL:
+            {
+                if (payload_length != CITJS_PROVISION_INSTALL_SIZE) {
+                    status = CITJS_ERR_LENGTH;
+                    (void)citjs_crypto_provision_abort();
+                    break;
+                }
+                if (response_capacity < CITJS_HEADER_SIZE + CITJS_PROVISION_RECEIPT_SIZE) {
+                    status = CITJS_ERR_INTERNAL;
+                    (void)citjs_crypto_provision_abort();
+                    break;
+                }
+                size_t receipt_length = 0;
+                psa_status_t rc = citjs_crypto_provision_install(
+                    request + CITJS_HEADER_SIZE, payload_length,
+                    provision_buffer, sizeof(provision_buffer), &receipt_length);
+                if (rc != PSA_SUCCESS || receipt_length != CITJS_PROVISION_RECEIPT_SIZE) {
+                    status = (rc == PSA_ERROR_BAD_STATE || rc == PSA_ERROR_NOT_PERMITTED ||
+                        rc == PSA_ERROR_INVALID_SIGNATURE || rc == PSA_ERROR_DATA_INVALID)
+                        ? CITJS_ERR_UNAUTHORIZED : CITJS_ERR_INTERNAL;
+                    (void)citjs_crypto_provision_abort();
+                    break;
+                }
+                payload = provision_buffer;
+                response_length = (uint16_t)receipt_length;
                 break;
             }
 

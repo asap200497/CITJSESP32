@@ -1,5 +1,6 @@
 
 #include "citjs_crypto.h"
+#include "citjs_storage.h"
 #include "esp_log.h"
 #include <stdbool.h>
 #include <string.h>
@@ -1066,7 +1067,7 @@ static psa_status_t citjs_server_selftest(void)
 //
 // The session holds volatile PSA keys and public transcript data.
 // All transitions and timer cleanup share the same mutex.
-// No operational key is installed in this implementation.
+// Pending operational keys are separate persistent objects.
 
 static SemaphoreHandle_t provision_mutex;
 static esp_timer_handle_t provision_timer;
@@ -1082,6 +1083,8 @@ static struct {
     psa_key_id_t ecdh_key;
     psa_key_id_t transport_key;
     psa_key_id_t confirmation_key;
+    psa_key_id_t install_kek;
+    psa_key_id_t install_candidate;
     provision_phase_t phase;
     int64_t deadline_us;
     uint8_t hello[CITJS_PROVISION_HELLO_SIZE];
@@ -1110,7 +1113,9 @@ static psa_status_t provision_clear_locked(void)
     bool was_active = provision_session.phase != PROVISION_IDLE ||
         provision_session.ecdh_key != 0 ||
         provision_session.transport_key != 0 ||
-        provision_session.confirmation_key != 0;
+        provision_session.confirmation_key != 0 ||
+        provision_session.install_kek != 0 ||
+        provision_session.install_candidate != 0;
 
     // Invalidate permissions BEFORE attempting key destruction.
     provision_session.phase = PROVISION_IDLE;
@@ -1127,6 +1132,10 @@ static psa_status_t provision_clear_locked(void)
     psa_status_t confirm_rc = provision_destroy_key(&provision_session.confirmation_key);
     if (rc == PSA_SUCCESS) rc = transport_rc;
     if (rc == PSA_SUCCESS) rc = confirm_rc;
+    psa_status_t kek_rc = provision_destroy_key(&provision_session.install_kek);
+    psa_status_t candidate_rc = provision_destroy_key(&provision_session.install_candidate);
+    if (rc == PSA_SUCCESS) rc = kek_rc;
+    if (rc == PSA_SUCCESS) rc = candidate_rc;
     if (was_active && rc == PSA_SUCCESS)
         ESP_LOGI(TAG, "Provisioning session cleared");
     return rc;
@@ -1413,7 +1422,7 @@ psa_status_t citjs_crypto_provision_confirm(
     if (rc != PSA_SUCCESS) goto cleanup;
     ESP_LOGI(TAG, "PROVISION_CONFIRM: ECDH and separate HKDF keys derived");
     // Session keys are volatile, non-exportable PSA objects.
-    // No transport operation is exposed by this firmware yet.
+    // Transport key permits authenticated decryption only.
     psa_set_key_type(&attr, PSA_KEY_TYPE_AES);
     psa_set_key_bits(&attr, 256);
     psa_set_key_lifetime(&attr, PSA_KEY_LIFETIME_VOLATILE);
@@ -1545,6 +1554,373 @@ failure:
     (void)provision_clear_locked();
     provision_wipe(ack, CITJS_PROVISION_PROOF_SIZE);
     ESP_LOGE(TAG, "PROVISION_FINISH_AUTH failed: %ld", (long)rc);
+    xSemaphoreGive(provision_mutex);
+    return rc;
+}
+
+
+// RFC 3394 unwrap, specialized for a 32-byte key (n=4). AES itself is PSA.
+// Reject the integrity check before releasing key bytes.
+static psa_status_t provision_unwrap_256(
+    psa_key_id_t kek, const uint8_t wrapped[40], uint8_t key[32])
+{
+    uint8_t a[8], r[32], block[16], out[16];
+    psa_status_t rc = PSA_SUCCESS;
+    size_t actual = 0;
+    provision_wipe(key, 32);
+    memcpy(a, wrapped, 8);
+    memcpy(r, wrapped + 8, 32);
+
+    for (int j = 5; j >= 0; --j) {
+        for (int i = 4; i >= 1; --i) {
+            uint64_t t = (uint64_t)(4 * j + i);
+            memcpy(block, a, 8);
+            for (int k = 7; k >= 0; --k) {
+                block[k] ^= (uint8_t)t;
+                t >>= 8;
+            }
+            memcpy(block + 8, r + (i - 1) * 8, 8);
+            rc = psa_cipher_decrypt(kek, PSA_ALG_ECB_NO_PADDING,
+                block, sizeof(block), out, sizeof(out), &actual);
+            if (rc != PSA_SUCCESS) goto done;
+            if (actual != sizeof(out)) {
+                rc = PSA_ERROR_DATA_INVALID;
+                goto done;
+            }
+            memcpy(a, out, 8);
+            memcpy(r + (i - 1) * 8, out + 8, 8);
+        }
+    }
+    uint8_t diff = 0;
+    for (size_t i = 0; i < sizeof(a); ++i) diff |= a[i] ^ 0xA6u;
+    if (diff != 0) {
+        rc = PSA_ERROR_INVALID_SIGNATURE;
+        goto done;
+    }
+    memcpy(key, r, 32);
+done:
+    provision_wipe(a, sizeof(a));
+    provision_wipe(r, sizeof(r));
+    provision_wipe(block, sizeof(block));
+    provision_wipe(out, sizeof(out));
+    return rc;
+}
+
+static psa_status_t provision_import_kek(const uint8_t key[32], psa_key_id_t *id)
+{
+    psa_key_attributes_t attr = PSA_KEY_ATTRIBUTES_INIT;
+    psa_set_key_type(&attr, PSA_KEY_TYPE_AES);
+    psa_set_key_bits(&attr, 256);
+    psa_set_key_lifetime(&attr, PSA_KEY_LIFETIME_VOLATILE);
+    psa_set_key_usage_flags(&attr, PSA_KEY_USAGE_DECRYPT);
+    psa_set_key_algorithm(&attr, PSA_ALG_ECB_NO_PADDING);
+    psa_status_t rc = psa_import_key(&attr, key, 32, id);
+    psa_reset_key_attributes(&attr);
+    return rc;
+}
+
+static psa_status_t provision_import_operational(
+    const uint8_t key[32], bool persistent, psa_key_id_t *id)
+{
+    psa_key_attributes_t attr = PSA_KEY_ATTRIBUTES_INIT;
+    psa_set_key_type(&attr, PSA_KEY_TYPE_AES);
+    psa_set_key_bits(&attr, 256);
+    psa_set_key_lifetime(&attr, persistent ?
+        PSA_KEY_LIFETIME_PERSISTENT : PSA_KEY_LIFETIME_VOLATILE);
+    if (persistent) psa_set_key_id(&attr, CITJS_OPERATIONAL_KEY_ID);
+    // No export, copy, encrypt, decrypt or derive permissions.
+    psa_set_key_usage_flags(&attr, PSA_KEY_USAGE_SIGN_MESSAGE | PSA_KEY_USAGE_VERIFY_MESSAGE);
+    psa_set_key_algorithm(&attr, PSA_ALG_CMAC);
+    psa_status_t rc = psa_import_key(&attr, key, 32, id);
+    psa_reset_key_attributes(&attr);
+    return rc;
+}
+
+
+// Public RFC 3394 section 4.6 vector; no persistent objects are created.
+static psa_status_t provision_install_selftest(void)
+{
+    static const uint8_t test_kek[32] = {
+        0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07,
+        0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f,
+        0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17,
+        0x18, 0x19, 0x1a, 0x1b, 0x1c, 0x1d, 0x1e, 0x1f
+    };
+    static const uint8_t expected[32] = {
+        0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77,
+        0x88, 0x99, 0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff,
+        0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07,
+        0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f
+    };
+    static const uint8_t wrapped[40] = {
+        0x28, 0xc9, 0xf4, 0x04, 0xc4, 0xb8, 0x10, 0xf4,
+        0xcb, 0xcc, 0xb3, 0x5c, 0xfb, 0x87, 0xf8, 0x26,
+        0x3f, 0x57, 0x86, 0xe2, 0xd8, 0x0e, 0xd3, 0x26,
+        0xcb, 0xc7, 0xf0, 0xe7, 0x1a, 0x99, 0xf4, 0x3b,
+        0xfb, 0x98, 0x8b, 0x9b, 0x7a, 0x02, 0xdd, 0x21
+    };
+    static const uint8_t expected_cmac[16] = {
+        0xe0, 0x5a, 0xf2, 0xd7, 0xeb, 0x71, 0xc8, 0x2e,
+        0x03, 0x7a, 0x04, 0x14, 0xca, 0x7a, 0x5c, 0xda
+    };
+
+    uint8_t key[32] = {0}, mac[16] = {0}, tampered[40];
+    psa_key_id_t kek_id = 0, cmac_id = 0;
+    size_t actual = 0;
+    psa_status_t rc = provision_import_kek(test_kek, &kek_id);
+    if (rc != PSA_SUCCESS) goto done;
+    rc = provision_unwrap_256(kek_id, wrapped, key);
+    if (rc != PSA_SUCCESS) goto done;
+    if (memcmp(key, expected, sizeof(key)) != 0) { rc = PSA_ERROR_DATA_INVALID; goto done; }
+    rc = provision_import_operational(key, false, &cmac_id);
+    if (rc != PSA_SUCCESS) goto done;
+    rc = psa_mac_compute(cmac_id, PSA_ALG_CMAC, key, 0, mac, sizeof(mac), &actual);
+    if (rc != PSA_SUCCESS) goto done;
+    if (actual != sizeof(mac) || memcmp(mac, expected_cmac, sizeof(mac)) != 0) {
+        rc = PSA_ERROR_DATA_INVALID;
+        goto done;
+    }
+    memcpy(tampered, wrapped, sizeof(tampered));
+    tampered[0] ^= 1;
+    rc = provision_unwrap_256(kek_id, tampered, key);
+    if (rc != PSA_ERROR_INVALID_SIGNATURE) { rc = PSA_ERROR_BAD_STATE; goto done; }
+    for (size_t i = 0; i < sizeof(key); ++i) {
+        if (key[i] != 0) { rc = PSA_ERROR_BAD_STATE; goto done; }
+    }
+    rc = PSA_SUCCESS;
+done:
+    provision_wipe(key, sizeof(key));
+    provision_wipe(mac, sizeof(mac));
+    psa_status_t tmp_rc = provision_destroy_key(&cmac_id);
+    if (rc == PSA_SUCCESS) rc = tmp_rc;
+    tmp_rc = provision_destroy_key(&kek_id);
+    if (rc == PSA_SUCCESS) rc = tmp_rc;
+    if (rc == PSA_SUCCESS)
+        ESP_LOGI(TAG, "AES-256 KEY WRAP AND CMAC SELF-TEST PASSED");
+    else
+        ESP_LOGE(TAG, "AES-256 KEY WRAP/CMAC self-test failed: %ld", (long)rc);
+    return rc;
+}
+
+static psa_status_t provision_check_operational(bool *exists)
+{
+    *exists = false;
+    psa_key_attributes_t attr = PSA_KEY_ATTRIBUTES_INIT;
+    psa_status_t rc = psa_get_key_attributes(CITJS_OPERATIONAL_KEY_ID, &attr);
+    if (rc == PSA_ERROR_DOES_NOT_EXIST || rc == PSA_ERROR_INVALID_HANDLE) {
+        rc = PSA_SUCCESS;
+    } else if (rc == PSA_SUCCESS) {
+        *exists = true;
+        psa_key_usage_t usage = psa_get_key_usage_flags(&attr);
+        psa_key_usage_t required = PSA_KEY_USAGE_SIGN_MESSAGE | PSA_KEY_USAGE_VERIFY_MESSAGE;
+        // Some PSA implementations add hash permission bits for message signing.
+        // Permit no export/copy or non-MAC functionality.
+        psa_key_usage_t allowed = required | PSA_KEY_USAGE_SIGN_HASH | PSA_KEY_USAGE_VERIFY_HASH;
+        if (psa_get_key_type(&attr) != PSA_KEY_TYPE_AES ||
+            psa_get_key_bits(&attr) != 256 ||
+            psa_get_key_lifetime(&attr) != PSA_KEY_LIFETIME_PERSISTENT ||
+            psa_get_key_algorithm(&attr) != PSA_ALG_CMAC ||
+            (usage & required) != required || (usage & ~allowed) != 0)
+            rc = PSA_ERROR_BAD_STATE;
+    }
+    psa_reset_key_attributes(&attr);
+    return rc;
+}
+
+static psa_status_t provision_check_install_state(
+    citjs_config_t *config, citjs_install_record_t *record,
+    bool *found, bool *key_exists)
+{
+    if (citjs_storage_load(config) != ESP_OK ||
+        citjs_storage_install_load(record, found) != ESP_OK)
+        return PSA_ERROR_STORAGE_FAILURE;
+    psa_status_t rc = provision_check_operational(key_exists);
+    if (rc != PSA_SUCCESS) return rc;
+    if ((*key_exists && !*found) ||
+        (*found && record->phase == CITJS_INSTALL_STAGED && !*key_exists) ||
+        (config->provisioned && (!*found || !*key_exists ||
+            record->phase != CITJS_INSTALL_STAGED ||
+            config->key_version != record->key_version)) ||
+        (!config->provisioned && config->key_version != 0))
+        return PSA_ERROR_BAD_STATE;
+    return PSA_SUCCESS;
+}
+
+static psa_status_t provision_install_boot_check(void)
+{
+    citjs_config_t config;
+    citjs_install_record_t record;
+    bool found, key_exists;
+    psa_status_t rc = provision_check_install_state(&config, &record, &found, &key_exists);
+    if (rc != PSA_SUCCESS) {
+        ESP_LOGE(TAG, "Operational key/storage inconsistency: %ld", (long)rc);
+        return rc;
+    }
+    ESP_LOGI(TAG, "Operational provisioning: %s",
+        config.provisioned ? "PROVISIONED" :
+        found ? "INSTALLATION_PENDING" : "UNPROVISIONED");
+    return PSA_SUCCESS;
+}
+
+// An initial install never activates the lock. The durable intent protects
+// against power loss between NVS commit and PSA import. A later authenticated
+// session can retry the SAME BDK/version and cryptographically compare keys.
+psa_status_t citjs_crypto_provision_install(
+    const uint8_t *envelope, size_t envelope_length,
+    uint8_t *receipt, size_t receipt_capacity, size_t *receipt_length)
+{
+    static const uint8_t aad_context[] = "CITJS-PROVISION-OPERATIONAL-DELIVERY-V1";
+    static const uint8_t kek_context[] = "CITJS-PROVISION-OPERATIONAL-KEK-V1";
+    static const uint8_t receipt_context[] = "CITJS-PROVISION-INSTALLED-V1";
+    uint8_t aad[sizeof(aad_context)-1 + 32 + 16];
+    uint8_t kek_message[sizeof(kek_context)-1 + 32];
+    uint8_t receipt_message[sizeof(receipt_context)-1 + 32 + 16 + 16 + 4];
+    uint8_t plaintext[60] = {0}, kek[32] = {0}, operational[32] = {0};
+    uint8_t candidate_mac[16] = {0};
+    psa_key_id_t installed_id = 0;
+    citjs_config_t config;
+    citjs_install_record_t record;
+    bool found = false, key_exists = false;
+    size_t actual = 0;
+    psa_status_t rc = PSA_ERROR_BAD_STATE;
+
+    if (!receipt_length) return PSA_ERROR_INVALID_ARGUMENT;
+    *receipt_length = 0;
+    if (!envelope || envelope_length != CITJS_PROVISION_INSTALL_SIZE ||
+        !receipt || receipt_capacity < CITJS_PROVISION_RECEIPT_SIZE)
+        return PSA_ERROR_INVALID_ARGUMENT;
+    if (!provision_mutex || xSemaphoreTake(provision_mutex, portMAX_DELAY) != pdTRUE)
+        return PSA_ERROR_BAD_STATE;
+
+    if (provision_session.phase != PROVISION_MUTUALLY_AUTHENTICATED ||
+        provision_session.deadline_us == 0 ||
+        esp_timer_get_time() >= provision_session.deadline_us ||
+        !provision_session.transport_key || !provision_session.confirmation_key)
+        goto cleanup;
+    if (memcmp(envelope, provision_session.session_id, 16) != 0) {
+        rc = PSA_ERROR_INVALID_SIGNATURE;
+        goto cleanup;
+    }
+
+    memcpy(aad, aad_context, sizeof(aad_context)-1);
+    memcpy(aad + sizeof(aad_context)-1, provision_session.transcript_hash, 32);
+    memcpy(aad + sizeof(aad_context)-1 + 32, provision_session.session_id, 16);
+    // Node envelope: ID[16] || nonce[12] || ciphertext[60] || tag[16].
+    rc = psa_aead_decrypt(provision_session.transport_key, PSA_ALG_GCM,
+        envelope + 16, 12, aad, sizeof(aad), envelope + 28, 76,
+        plaintext, sizeof(plaintext), &actual);
+    if (rc != PSA_SUCCESS) goto cleanup;
+    if (actual != sizeof(plaintext) ||
+        memcmp(plaintext, (const uint8_t[]){0, 0, 0, 1}, 4) != 0) {
+        rc = PSA_ERROR_DATA_INVALID;
+        goto cleanup;
+    }
+
+    rc = provision_check_install_state(&config, &record, &found, &key_exists);
+    if (rc != PSA_SUCCESS) goto cleanup;
+    if (config.provisioned || (found &&
+        memcmp(record.bdk_id, plaintext + 4, CITJS_BDK_ID_SIZE) != 0)) {
+        rc = PSA_ERROR_NOT_PERMITTED;
+        goto cleanup;
+    }
+
+    memcpy(kek_message, kek_context, sizeof(kek_context)-1);
+    memcpy(kek_message + sizeof(kek_context)-1, provision_session.transcript_hash, 32);
+    rc = psa_mac_compute(provision_session.confirmation_key, PSA_ALG_HMAC(PSA_ALG_SHA_256),
+        kek_message, sizeof(kek_message), kek, sizeof(kek), &actual);
+    if (rc != PSA_SUCCESS) goto cleanup;
+    if (actual != sizeof(kek)) { rc = PSA_ERROR_DATA_INVALID; goto cleanup; }
+    rc = provision_import_kek(kek, &provision_session.install_kek);
+    provision_wipe(kek, sizeof(kek));
+    if (rc != PSA_SUCCESS) goto cleanup;
+    rc = provision_unwrap_256(provision_session.install_kek, plaintext + 20, operational);
+    if (rc != PSA_SUCCESS) goto cleanup;
+    rc = provision_destroy_key(&provision_session.install_kek);
+    if (rc != PSA_SUCCESS) goto cleanup;
+
+    size_t off = sizeof(receipt_context)-1;
+    memcpy(receipt_message, receipt_context, off);
+    memcpy(receipt_message + off, provision_session.transcript_hash, 32); off += 32;
+    memcpy(receipt_message + off, provision_session.session_id, 16); off += 16;
+    memcpy(receipt_message + off, plaintext + 4, 16); off += 16;
+    memcpy(receipt_message + off, plaintext, 4);
+    if (esp_timer_get_time() >= provision_session.deadline_us) {
+        rc = PSA_ERROR_BAD_STATE;
+        goto cleanup;
+    }
+
+    if (key_exists) {
+        // Do not overwrite even if the BDK ID matches: prove that this
+        // delivered key equals the already-installed key using a CMAC.
+        rc = provision_import_operational(operational, false, &provision_session.install_candidate);
+        provision_wipe(operational, sizeof(operational));
+        if (rc != PSA_SUCCESS) goto cleanup;
+        rc = psa_mac_compute(provision_session.install_candidate, PSA_ALG_CMAC,
+            receipt_message, sizeof(receipt_message), candidate_mac, sizeof(candidate_mac), &actual);
+        if (rc != PSA_SUCCESS) goto cleanup;
+        if (actual != sizeof(candidate_mac)) { rc = PSA_ERROR_DATA_INVALID; goto cleanup; }
+        rc = psa_mac_verify(CITJS_OPERATIONAL_KEY_ID, PSA_ALG_CMAC,
+            receipt_message, sizeof(receipt_message), candidate_mac, sizeof(candidate_mac));
+        if (rc != PSA_SUCCESS) goto cleanup;
+        ESP_LOGI(TAG, "Pending operational key matched; reusing persistent key");
+    } else {
+        if (!found) {
+            memset(&record, 0, sizeof(record));
+            record.format = CITJS_INSTALL_FORMAT;
+            record.key_version = 1;
+            record.phase = CITJS_INSTALL_INTENT;
+            memcpy(record.bdk_id, plaintext + 4, CITJS_BDK_ID_SIZE);
+            if (citjs_storage_install_save(&record) != ESP_OK) {
+                rc = PSA_ERROR_STORAGE_FAILURE;
+                goto cleanup;
+            }
+        }
+        // Never destroy or replace a persistent operational key on failure.
+        if (esp_timer_get_time() >= provision_session.deadline_us) {
+            rc = PSA_ERROR_BAD_STATE;
+            goto cleanup;
+        }
+        rc = provision_import_operational(operational, true, &installed_id);
+        provision_wipe(operational, sizeof(operational));
+        if (rc != PSA_SUCCESS) goto cleanup;
+        if (installed_id != CITJS_OPERATIONAL_KEY_ID) { rc = PSA_ERROR_BAD_STATE; goto cleanup; }
+        rc = provision_check_operational(&key_exists);
+        if (rc != PSA_SUCCESS) goto cleanup;
+        if (!key_exists) { rc = PSA_ERROR_BAD_STATE; goto cleanup; }
+    }
+
+    record.phase = CITJS_INSTALL_STAGED;
+    if (citjs_storage_install_save(&record) != ESP_OK) {
+        rc = PSA_ERROR_STORAGE_FAILURE;
+        goto cleanup;
+    }
+    memcpy(receipt, provision_session.session_id, 16);
+    rc = psa_mac_compute(CITJS_OPERATIONAL_KEY_ID, PSA_ALG_CMAC,
+        receipt_message, sizeof(receipt_message), receipt + 16, 16, &actual);
+    if (rc != PSA_SUCCESS) goto cleanup;
+    if (actual != 16) { rc = PSA_ERROR_DATA_INVALID; goto cleanup; }
+    if (esp_timer_get_time() >= provision_session.deadline_us) {
+        rc = PSA_ERROR_BAD_STATE;
+        goto cleanup;
+    }
+
+cleanup:
+    provision_wipe(plaintext, sizeof(plaintext));
+    provision_wipe(kek, sizeof(kek));
+    provision_wipe(operational, sizeof(operational));
+    provision_wipe(candidate_mac, sizeof(candidate_mac));
+    // All transient handles are tracked in the session, including on failure.
+    // No further use of transport keys in this session; the durable pending
+    // record survives abort, disconnect or reboot.
+    psa_status_t tmp_rc = provision_clear_locked();
+    if (rc == PSA_SUCCESS) rc = tmp_rc;
+    if (rc == PSA_SUCCESS) {
+        *receipt_length = CITJS_PROVISION_RECEIPT_SIZE;
+        ESP_LOGI(TAG, "PROVISION_INSTALL: persistent key staged; receipt generated (32 bytes)");
+    } else {
+        provision_wipe(receipt, CITJS_PROVISION_RECEIPT_SIZE);
+        ESP_LOGE(TAG, "PROVISION_INSTALL failed: %ld", (long)rc);
+    }
     xSemaphoreGive(provision_mutex);
     return rc;
 }
@@ -1691,6 +2067,12 @@ psa_status_t citjs_crypto_init(void)
 
     if (status != PSA_SUCCESS)
         return status;
+
+    status = provision_install_selftest();
+    if (status != PSA_SUCCESS) return status;
+
+    status = provision_install_boot_check();
+    if (status != PSA_SUCCESS) return status;
 
     return provision_session_init();
 }

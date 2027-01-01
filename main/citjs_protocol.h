@@ -24,6 +24,7 @@ extern "C" {
 #define CITJS_CMD_PROVISION_ABORT       0x07
 #define CITJS_CMD_PROVISION_CONFIRM     0x08
 #define CITJS_CMD_PROVISION_FINISH_AUTH 0x09
+#define CITJS_CMD_PROVISION_INSTALL     0x0A
 
 // Response status
 
@@ -43,6 +44,7 @@ extern "C" {
 
 #define CITJS_NOT_PROVISIONED   0x00
 #define CITJS_PROVISIONED       0x01
+#define CITJS_INSTALLATION_PENDING 0x02
 #define CITJS_PROVISION_UNKNOWN 0xFF
 
 // GET_INFO payload
