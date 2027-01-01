@@ -355,3 +355,48 @@ esp_err_t citjs_storage_install_save(const citjs_install_record_t *record)
     nvs_close(handle);
     return err;
 }
+
+
+// Exactly one initial activation authorization. Only the crypto layer may
+// call save, after checking authority signature, device identity and CMAC.
+#define STORAGE_ACTIVATION_KEY "op_activate"
+
+esp_err_t citjs_storage_activation_load(
+    uint8_t token[CITJS_ACTIVATION_TOKEN_SIZE], bool *found)
+{
+    if (!token || !found) return ESP_ERR_INVALID_ARG;
+    *found = false;
+    memset(token, 0, CITJS_ACTIVATION_TOKEN_SIZE);
+    nvs_handle_t handle;
+    esp_err_t rc = nvs_open(STORAGE_NAMESPACE, NVS_READONLY, &handle);
+    if (rc != ESP_OK) return rc;
+    size_t len = CITJS_ACTIVATION_TOKEN_SIZE;
+    rc = nvs_get_blob(handle, STORAGE_ACTIVATION_KEY, token, &len);
+    nvs_close(handle);
+    if (rc == ESP_ERR_NVS_NOT_FOUND) return ESP_OK;
+    if (rc != ESP_OK) return rc;
+    if (len != CITJS_ACTIVATION_TOKEN_SIZE) return ESP_ERR_INVALID_SIZE;
+    *found = true;
+    return ESP_OK;
+}
+
+esp_err_t citjs_storage_activation_save(
+    const uint8_t token[CITJS_ACTIVATION_TOKEN_SIZE])
+{
+    if (!token) return ESP_ERR_INVALID_ARG;
+    uint8_t existing[CITJS_ACTIVATION_TOKEN_SIZE];
+    bool found;
+    esp_err_t rc = citjs_storage_activation_load(existing, &found);
+    if (rc != ESP_OK) return rc;
+    if (found)
+        return memcmp(existing, token, sizeof(existing)) == 0
+            ? ESP_OK : ESP_ERR_INVALID_STATE;
+
+    nvs_handle_t handle;
+    rc = nvs_open(STORAGE_NAMESPACE, NVS_READWRITE, &handle);
+    if (rc != ESP_OK) return rc;
+    rc = nvs_set_blob(handle, STORAGE_ACTIVATION_KEY, token, CITJS_ACTIVATION_TOKEN_SIZE);
+    if (rc == ESP_OK) rc = nvs_commit(handle);
+    nvs_close(handle);
+    return rc;
+}

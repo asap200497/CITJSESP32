@@ -32,6 +32,8 @@ extern "C" {
 #define CITJS_PROVISION_PROOF_SIZE     48
 #define CITJS_PROVISION_INSTALL_SIZE   104
 #define CITJS_PROVISION_RECEIPT_SIZE   32
+#define CITJS_PROVISION_ACTIVATE_SIZE  202
+#define CITJS_PROVISION_ACTIVATION_ACK_SIZE 80
 #define CITJS_PROVISION_TIMEOUT_US     60000000ULL
 
 // One temporary session at a time; expires after 60 seconds.
@@ -62,6 +64,14 @@ psa_status_t citjs_crypto_provision_finish_auth(
 psa_status_t citjs_crypto_provision_install(
     const uint8_t *envelope, size_t envelope_length,
     uint8_t *receipt, size_t receipt_capacity, size_t *receipt_length
+);
+
+// Verify a durable signed activation authorization against the installed
+// key and the device identity. Return activation ID + ECDSA acknowledgement
+// only after persistent config commit. Same-token retry is idempotent.
+psa_status_t citjs_crypto_provision_activate(
+    const uint8_t *token, size_t token_length,
+    uint8_t *ack, size_t ack_capacity, size_t *ack_length
 );
 
 // Safe to call before initialization or with no active session.

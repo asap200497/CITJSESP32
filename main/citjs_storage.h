@@ -46,6 +46,14 @@ typedef struct {
 esp_err_t citjs_storage_install_load(citjs_install_record_t *record, bool *found);
 esp_err_t citjs_storage_install_save(const citjs_install_record_t *record);
 
+// Immutable, signed activation authorization. Store before setting the
+// provisioned flag so power-loss recovery can revalidate it at boot.
+#define CITJS_ACTIVATION_TOKEN_SIZE 202u
+esp_err_t citjs_storage_activation_load(
+    uint8_t token[CITJS_ACTIVATION_TOKEN_SIZE], bool *found);
+esp_err_t citjs_storage_activation_save(
+    const uint8_t token[CITJS_ACTIVATION_TOKEN_SIZE]);
+
 // Initialize persistent storage
 
 esp_err_t citjs_storage_init(void);

@@ -474,6 +474,10 @@ int citjs_process_packet(
                     status = CITJS_ERR_BUSY;
                     break;
                 }
+                if (rc == PSA_ERROR_NOT_PERMITTED) {
+                    status = CITJS_ERR_UNAUTHORIZED;
+                    break;
+                }
 
                 if (rc != PSA_SUCCESS ||
                     hello_length != CITJS_PROVISION_HELLO_SIZE) {
@@ -566,6 +570,31 @@ int citjs_process_packet(
                 }
                 payload = provision_buffer;
                 response_length = (uint16_t)receipt_length;
+                break;
+            }
+
+            case CITJS_CMD_PROVISION_ACTIVATE:
+            {
+                if (payload_length != CITJS_PROVISION_ACTIVATE_SIZE) {
+                    status = CITJS_ERR_LENGTH;
+                    break;
+                }
+                if (response_capacity < CITJS_HEADER_SIZE + CITJS_PROVISION_ACTIVATION_ACK_SIZE) {
+                    status = CITJS_ERR_INTERNAL;
+                    break;
+                }
+                size_t ack_length = 0;
+                psa_status_t rc = citjs_crypto_provision_activate(
+                    request + CITJS_HEADER_SIZE, payload_length,
+                    provision_buffer, sizeof(provision_buffer), &ack_length);
+                if (rc != PSA_SUCCESS || ack_length != CITJS_PROVISION_ACTIVATION_ACK_SIZE) {
+                    status = (rc == PSA_ERROR_BAD_STATE || rc == PSA_ERROR_NOT_PERMITTED ||
+                        rc == PSA_ERROR_INVALID_SIGNATURE || rc == PSA_ERROR_DATA_INVALID)
+                        ? CITJS_ERR_UNAUTHORIZED : CITJS_ERR_INTERNAL;
+                    break;
+                }
+                payload = provision_buffer;
+                response_length = (uint16_t)ack_length;
                 break;
             }
 

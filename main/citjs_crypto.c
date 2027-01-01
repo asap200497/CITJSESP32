@@ -5,6 +5,7 @@
 #include <stdbool.h>
 #include <string.h>
 #include "esp_timer.h"
+#include "esp_mac.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
 
@@ -1238,6 +1239,19 @@ psa_status_t citjs_crypto_provision_begin(
     if (xSemaphoreTake(provision_mutex, portMAX_DELAY) != pdTRUE)
         return PSA_ERROR_BAD_STATE;
 
+    citjs_config_t config;
+    uint8_t activation[CITJS_ACTIVATION_TOKEN_SIZE];
+    bool activation_found = false;
+    if (citjs_storage_load(&config) != ESP_OK ||
+        citjs_storage_activation_load(activation, &activation_found) != ESP_OK) {
+        xSemaphoreGive(provision_mutex);
+        return PSA_ERROR_STORAGE_FAILURE;
+    }
+    if (config.provisioned || activation_found) {
+        xSemaphoreGive(provision_mutex);
+        return PSA_ERROR_NOT_PERMITTED;
+    }
+
     // Do not silently replace an active session.
     if (provision_session.deadline_us != 0 &&
         esp_timer_get_time() < provision_session.deadline_us) {
@@ -1746,6 +1760,89 @@ static psa_status_t provision_check_install_state(
     return PSA_SUCCESS;
 }
 
+// Wire format (all integers big endian):
+// id[16] || factory MAC[6] || SHA256(identity point)[32] || BDK ID[16] ||
+// version[4] || install session ID[16] || transcript hash[32] || CMAC[16]
+// || ECDSA-P256 r||s[64]. All offsets match provisioningCrypto.ts.
+#define ACT_ID_OFFSET 0u
+#define ACT_MAC_OFFSET 16u
+#define ACT_IDENTITY_OFFSET 22u
+#define ACT_BDK_OFFSET 54u
+#define ACT_VERSION_OFFSET 70u
+#define ACT_SESSION_OFFSET 74u
+#define ACT_TRANSCRIPT_OFFSET 90u
+#define ACT_RECEIPT_OFFSET 122u
+#define ACT_UNSIGNED_SIZE 138u
+_Static_assert(CITJS_PROVISION_ACTIVATE_SIZE == ACT_UNSIGNED_SIZE + CITJS_SIGNATURE_SIZE,
+    "Invalid activation size");
+_Static_assert(CITJS_PROVISION_ACTIVATE_SIZE == CITJS_ACTIVATION_TOKEN_SIZE,
+    "Invalid activation storage size");
+
+static psa_status_t provision_verify_activation(
+    const uint8_t token[CITJS_PROVISION_ACTIVATE_SIZE],
+    const citjs_install_record_t *record)
+{
+    static const uint8_t auth_context[] = "CITJS-PROVISION-ACTIVATION-V1";
+    static const uint8_t receipt_context[] = "CITJS-PROVISION-INSTALLED-V1";
+    uint8_t message[sizeof(auth_context)-1 + sizeof(CITJS_SERVER_PUBLIC_KEY) + ACT_UNSIGNED_SIZE];
+    uint8_t receipt_message[sizeof(receipt_context)-1 + 32 + 16 + 16 + 4];
+    uint8_t factory_mac[6], point[CITJS_PUBLIC_KEY_SIZE], identity_hash[32];
+    size_t actual = 0;
+
+    if (record->phase != CITJS_INSTALL_STAGED || record->key_version != 1 ||
+        memcmp(token + ACT_VERSION_OFFSET, (const uint8_t[]){0,0,0,1}, 4) != 0 ||
+        memcmp(token + ACT_BDK_OFFSET, record->bdk_id, CITJS_BDK_ID_SIZE) != 0)
+        return PSA_ERROR_NOT_PERMITTED;
+    if (esp_efuse_mac_get_default(factory_mac) != ESP_OK)
+        return PSA_ERROR_HARDWARE_FAILURE;
+    if (memcmp(factory_mac, token + ACT_MAC_OFFSET, sizeof(factory_mac)) != 0)
+        return PSA_ERROR_NOT_PERMITTED;
+
+    psa_status_t rc = citjs_crypto_get_public_key(point, sizeof(point), &actual);
+    if (rc != PSA_SUCCESS) return rc;
+    if (actual != sizeof(point) || point[0] != 0x04) return PSA_ERROR_DATA_INVALID;
+    rc = psa_hash_compute(PSA_ALG_SHA_256, point, sizeof(point),
+        identity_hash, sizeof(identity_hash), &actual);
+    if (rc != PSA_SUCCESS) return rc;
+    if (actual != sizeof(identity_hash) ||
+        memcmp(identity_hash, token + ACT_IDENTITY_OFFSET, sizeof(identity_hash)) != 0)
+        return PSA_ERROR_NOT_PERMITTED;
+
+    size_t off = sizeof(auth_context)-1;
+    memcpy(message, auth_context, off);
+    memcpy(message + off, CITJS_SERVER_PUBLIC_KEY, sizeof(CITJS_SERVER_PUBLIC_KEY));
+    off += sizeof(CITJS_SERVER_PUBLIC_KEY);
+    memcpy(message + off, token, ACT_UNSIGNED_SIZE);
+    rc = citjs_verify_server_signature(message, sizeof(message),
+        token + ACT_UNSIGNED_SIZE, CITJS_SIGNATURE_SIZE);
+    if (rc != PSA_SUCCESS) return rc;
+
+    // Verify the original installation receipt with the persistent key.
+    // This also works after a reboot and without temporary ECDH keys.
+    off = sizeof(receipt_context)-1;
+    memcpy(receipt_message, receipt_context, off);
+    memcpy(receipt_message + off, token + ACT_TRANSCRIPT_OFFSET, 32); off += 32;
+    memcpy(receipt_message + off, token + ACT_SESSION_OFFSET, 16); off += 16;
+    memcpy(receipt_message + off, token + ACT_BDK_OFFSET, 16); off += 16;
+    memcpy(receipt_message + off, token + ACT_VERSION_OFFSET, 4);
+    return psa_mac_verify(CITJS_OPERATIONAL_KEY_ID, PSA_ALG_CMAC,
+        receipt_message, sizeof(receipt_message), token + ACT_RECEIPT_OFFSET, 16);
+}
+
+// Commit configuration only after immutable signed authorization is durable
+// and verified. The caller has already validated the installation state.
+static psa_status_t provision_commit_activation(citjs_config_t *config)
+{
+    if (config->provisioned)
+        return config->key_version == 1 ? PSA_SUCCESS : PSA_ERROR_BAD_STATE;
+    config->provisioned = 1;
+    config->key_version = 1;
+    if (citjs_storage_save(config) != ESP_OK)
+        return PSA_ERROR_STORAGE_FAILURE;
+    ESP_LOGI(TAG, "Operational activation committed");
+    return PSA_SUCCESS;
+}
+
 static psa_status_t provision_install_boot_check(void)
 {
     citjs_config_t config;
@@ -1755,6 +1852,25 @@ static psa_status_t provision_install_boot_check(void)
     if (rc != PSA_SUCCESS) {
         ESP_LOGE(TAG, "Operational key/storage inconsistency: %ld", (long)rc);
         return rc;
+    }
+    uint8_t token[CITJS_ACTIVATION_TOKEN_SIZE];
+    bool activation_found;
+    if (citjs_storage_activation_load(token, &activation_found) != ESP_OK)
+        return PSA_ERROR_STORAGE_FAILURE;
+    if (config.provisioned && !activation_found)
+        return PSA_ERROR_BAD_STATE;
+    if (activation_found) {
+        if (!found || !key_exists || record.phase != CITJS_INSTALL_STAGED)
+            return PSA_ERROR_BAD_STATE;
+        rc = provision_verify_activation(token, &record);
+        if (rc != PSA_SUCCESS) return rc;
+        // Power loss between authorization and configuration commits:
+        // finish the previously authorized transaction, never re-import key.
+        if (!config.provisioned)
+            ESP_LOGI(TAG, "Recovering interrupted activation commit");
+        rc = provision_commit_activation(&config);
+        if (rc != PSA_SUCCESS) return rc;
+        ESP_LOGI(TAG, "Persistent activation authorization verified");
     }
     ESP_LOGI(TAG, "Operational provisioning: %s",
         config.provisioned ? "PROVISIONED" :
@@ -1818,7 +1934,13 @@ psa_status_t citjs_crypto_provision_install(
 
     rc = provision_check_install_state(&config, &record, &found, &key_exists);
     if (rc != PSA_SUCCESS) goto cleanup;
-    if (config.provisioned || (found &&
+    uint8_t activation[CITJS_ACTIVATION_TOKEN_SIZE];
+    bool activation_found = false;
+    if (citjs_storage_activation_load(activation, &activation_found) != ESP_OK) {
+        rc = PSA_ERROR_STORAGE_FAILURE;
+        goto cleanup;
+    }
+    if (config.provisioned || activation_found || (found &&
         memcmp(record.bdk_id, plaintext + 4, CITJS_BDK_ID_SIZE) != 0)) {
         rc = PSA_ERROR_NOT_PERMITTED;
         goto cleanup;
@@ -1920,6 +2042,83 @@ cleanup:
     } else {
         provision_wipe(receipt, CITJS_PROVISION_RECEIPT_SIZE);
         ESP_LOGE(TAG, "PROVISION_INSTALL failed: %ld", (long)rc);
+    }
+    xSemaphoreGive(provision_mutex);
+    return rc;
+}
+
+// Activation is a separate durable operation; no live temporary session
+// is required. An exact replay regenerates an acknowledgement after verifying
+// the saved token and persistent key, but cannot replace either.
+psa_status_t citjs_crypto_provision_activate(
+    const uint8_t *token, size_t token_length,
+    uint8_t *ack, size_t ack_capacity, size_t *ack_length)
+{
+    static const uint8_t ack_context[] = "CITJS-PROVISION-ACTIVATED-V1";
+    uint8_t message[sizeof(ack_context)-1 + sizeof(CITJS_SERVER_PUBLIC_KEY)
+        + CITJS_PROVISION_ACTIVATE_SIZE];
+    uint8_t saved[CITJS_ACTIVATION_TOKEN_SIZE];
+    bool found = false, key_exists = false, saved_found = false;
+    citjs_install_record_t record;
+    citjs_config_t config;
+    size_t signature_length = 0;
+
+    if (!ack_length) return PSA_ERROR_INVALID_ARGUMENT;
+    *ack_length = 0;
+    if (!token || token_length != CITJS_PROVISION_ACTIVATE_SIZE ||
+        !ack || ack_capacity < CITJS_PROVISION_ACTIVATION_ACK_SIZE)
+        return PSA_ERROR_INVALID_ARGUMENT;
+    if (!provision_mutex || xSemaphoreTake(provision_mutex, portMAX_DELAY) != pdTRUE)
+        return PSA_ERROR_BAD_STATE;
+
+    psa_status_t rc = provision_check_install_state(&config, &record, &found, &key_exists);
+    if (rc != PSA_SUCCESS) goto done;
+    if (!found || !key_exists || record.phase != CITJS_INSTALL_STAGED) {
+        rc = PSA_ERROR_NOT_PERMITTED;
+        goto done;
+    }
+    if (citjs_storage_activation_load(saved, &saved_found) != ESP_OK) {
+        rc = PSA_ERROR_STORAGE_FAILURE;
+        goto done;
+    }
+    if ((config.provisioned && !saved_found) ||
+        (saved_found && memcmp(saved, token, sizeof(saved)) != 0)) {
+        rc = PSA_ERROR_NOT_PERMITTED;
+        goto done;
+    }
+    rc = provision_verify_activation(token, &record);
+    if (rc != PSA_SUCCESS) goto done;
+    ESP_LOGI(TAG, "Activation authority signature and installed key receipt verified");
+
+    // Invalidate any temporary session before allowing operational state.
+    rc = provision_clear_locked();
+    if (rc != PSA_SUCCESS) goto done;
+    if (!saved_found && citjs_storage_activation_save(token) != ESP_OK) {
+        rc = PSA_ERROR_STORAGE_FAILURE;
+        goto done;
+    }
+    rc = provision_commit_activation(&config);
+    if (rc != PSA_SUCCESS) goto done;
+
+    // ACK is emitted only after both persistent commits succeeded.
+    // On any error signing or delivering it, retry the same authorization.
+    size_t off = sizeof(ack_context)-1;
+    memcpy(message, ack_context, off);
+    memcpy(message + off, CITJS_SERVER_PUBLIC_KEY, sizeof(CITJS_SERVER_PUBLIC_KEY));
+    off += sizeof(CITJS_SERVER_PUBLIC_KEY);
+    memcpy(message + off, token, token_length);
+    memcpy(ack, token + ACT_ID_OFFSET, 16);
+    rc = psa_sign_message(CITJS_IDENTITY_KEY_ID, PSA_ALG_ECDSA(PSA_ALG_SHA_256),
+        message, sizeof(message), ack + 16, CITJS_SIGNATURE_SIZE, &signature_length);
+    if (rc == PSA_SUCCESS && signature_length != CITJS_SIGNATURE_SIZE)
+        rc = PSA_ERROR_DATA_INVALID;
+done:
+    if (rc == PSA_SUCCESS) {
+        *ack_length = CITJS_PROVISION_ACTIVATION_ACK_SIZE;
+        ESP_LOGI(TAG, "PROVISION_ACTIVATE: PROVISIONED; signed acknowledgement generated (80 bytes)");
+    } else {
+        provision_wipe(ack, CITJS_PROVISION_ACTIVATION_ACK_SIZE);
+        ESP_LOGE(TAG, "PROVISION_ACTIVATE failed: %ld", (long)rc);
     }
     xSemaphoreGive(provision_mutex);
     return rc;
