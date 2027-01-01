@@ -23,6 +23,7 @@ extern "C" {
 #define CITJS_CMD_PROVISION_BEGIN       0x06
 #define CITJS_CMD_PROVISION_ABORT       0x07
 #define CITJS_CMD_PROVISION_CONFIRM     0x08
+#define CITJS_CMD_PROVISION_FINISH_AUTH 0x09
 
 // Response status
 

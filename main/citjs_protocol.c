@@ -509,6 +509,33 @@ int citjs_process_packet(
                 break;
             }
 
+            case CITJS_CMD_PROVISION_FINISH_AUTH:
+            {
+                if (payload_length != CITJS_PROVISION_PROOF_SIZE) {
+                    status = CITJS_ERR_LENGTH;
+                    (void)citjs_crypto_provision_abort();
+                    break;
+                }
+                if (response_capacity < CITJS_HEADER_SIZE + CITJS_PROVISION_PROOF_SIZE) {
+                    status = CITJS_ERR_INTERNAL;
+                    (void)citjs_crypto_provision_abort();
+                    break;
+                }
+
+                size_t ack_length = 0;
+                psa_status_t rc = citjs_crypto_provision_finish_auth(
+                    request + CITJS_HEADER_SIZE, payload_length,
+                    provision_buffer, sizeof(provision_buffer), &ack_length);
+                if (rc != PSA_SUCCESS || ack_length != CITJS_PROVISION_PROOF_SIZE) {
+                    status = CITJS_ERR_UNAUTHORIZED;
+                    (void)citjs_crypto_provision_abort();
+                    break;
+                }
+                payload = provision_buffer;
+                response_length = (uint16_t)ack_length;
+                break;
+            }
+
             case CITJS_CMD_PROVISION_ABORT:
                 if (payload_length != 0) {
                     status = CITJS_ERR_LENGTH;

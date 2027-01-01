@@ -1064,44 +1064,72 @@ static psa_status_t citjs_server_selftest(void)
 // DEVELOPMENT PROVISIONING SESSION
 // ==========================================
 //
-// The session holds a volatile ECDH key and the public signed hello.
-// No operational key is accepted or stored in this implementation.
-// The ESP timer task and BLE host share this state under a mutex.
+// The session holds volatile PSA keys and public transcript data.
+// All transitions and timer cleanup share the same mutex.
+// No operational key is installed in this implementation.
 
 static SemaphoreHandle_t provision_mutex;
 static esp_timer_handle_t provision_timer;
 
+typedef enum {
+    PROVISION_IDLE = 0,
+    PROVISION_HELLO_GENERATED,
+    PROVISION_WAITING_SERVER_PROOF,
+    PROVISION_MUTUALLY_AUTHENTICATED
+} provision_phase_t;
+
 static struct {
     psa_key_id_t ecdh_key;
+    psa_key_id_t transport_key;
+    psa_key_id_t confirmation_key;
+    provision_phase_t phase;
     int64_t deadline_us;
     uint8_t hello[CITJS_PROVISION_HELLO_SIZE];
+    uint8_t session_id[16];
+    uint8_t transcript_hash[32];
 } provision_session;
+
+// Keep failed-to-destroy handles so a later abort can retry.
+static psa_status_t provision_destroy_key(psa_key_id_t *key)
+{
+    if (*key == 0)
+        return PSA_SUCCESS;
+
+    psa_status_t rc = psa_destroy_key(*key);
+    if (rc == PSA_SUCCESS || rc == PSA_ERROR_INVALID_HANDLE) {
+        *key = 0;
+        return PSA_SUCCESS;
+    }
+    ESP_LOGE(TAG, "Provisioning key destruction failed: %ld", (long)rc);
+    return rc;
+}
 
 // Must be called with provision_mutex held.
 static psa_status_t provision_clear_locked(void)
 {
+    bool was_active = provision_session.phase != PROVISION_IDLE ||
+        provision_session.ecdh_key != 0 ||
+        provision_session.transport_key != 0 ||
+        provision_session.confirmation_key != 0;
+
+    // Invalidate permissions BEFORE attempting key destruction.
+    provision_session.phase = PROVISION_IDLE;
     provision_session.deadline_us = 0;
     memset(provision_session.hello, 0, sizeof(provision_session.hello));
+    memset(provision_session.session_id, 0, sizeof(provision_session.session_id));
+    memset(provision_session.transcript_hash, 0, sizeof(provision_session.transcript_hash));
 
-    if (provision_timer != NULL) {
-        // An inactive/expired one-shot timer is normal.
+    if (provision_timer != NULL)
         (void)esp_timer_stop(provision_timer);
-    }
 
-    if (provision_session.ecdh_key == 0)
-        return PSA_SUCCESS;
-
-    psa_status_t status = psa_destroy_key(provision_session.ecdh_key);
-
-    if (status == PSA_SUCCESS || status == PSA_ERROR_INVALID_HANDLE) {
-        provision_session.ecdh_key = 0;
+    psa_status_t rc = provision_destroy_key(&provision_session.ecdh_key);
+    psa_status_t transport_rc = provision_destroy_key(&provision_session.transport_key);
+    psa_status_t confirm_rc = provision_destroy_key(&provision_session.confirmation_key);
+    if (rc == PSA_SUCCESS) rc = transport_rc;
+    if (rc == PSA_SUCCESS) rc = confirm_rc;
+    if (was_active && rc == PSA_SUCCESS)
         ESP_LOGI(TAG, "Provisioning session cleared");
-        return PSA_SUCCESS;
-    }
-
-    // Fail closed. Keep the ID so another abort can retry destruction.
-    ESP_LOGE(TAG, "Provisioning key destruction failed: %ld", (long)status);
-    return status;
+    return rc;
 }
 
 static void provision_expiry_callback(void *arg)
@@ -1283,6 +1311,7 @@ psa_status_t citjs_crypto_provision_begin(
         goto failure;
     }
 
+    provision_session.phase = PROVISION_HELLO_GENERATED;
     memcpy(hello, data, CITJS_PROVISION_HELLO_SIZE);
     *hello_length = CITJS_PROVISION_HELLO_SIZE;
 
@@ -1340,7 +1369,6 @@ psa_status_t citjs_crypto_provision_confirm(
     uint8_t hash[32] = {0}, secret[32] = {0}, transport[32] = {0}, confirm[32] = {0};
     uint8_t proof_message[sizeof(proof_context)-1 + 32];
     psa_key_attributes_t attr = PSA_KEY_ATTRIBUTES_INIT;
-    psa_key_id_t mac_key = 0;
     size_t actual = 0;
     psa_status_t rc = PSA_ERROR_BAD_STATE;
     if (!proof_length) return PSA_ERROR_INVALID_ARGUMENT;
@@ -1351,7 +1379,8 @@ psa_status_t citjs_crypto_provision_confirm(
     if (!provision_mutex || xSemaphoreTake(provision_mutex, portMAX_DELAY) != pdTRUE)
         return PSA_ERROR_BAD_STATE;
 
-    if (provision_session.ecdh_key == 0 || provision_session.deadline_us == 0 ||
+    if (provision_session.phase != PROVISION_HELLO_GENERATED ||
+        provision_session.ecdh_key == 0 || provision_session.deadline_us == 0 ||
         esp_timer_get_time() >= provision_session.deadline_us)
         goto cleanup;
     if (server[48] != 0x04) {
@@ -1383,16 +1412,31 @@ psa_status_t citjs_crypto_provision_confirm(
     rc = provision_hkdf(secret, hash, confirm_info, sizeof(confirm_info)-1, confirm);
     if (rc != PSA_SUCCESS) goto cleanup;
     ESP_LOGI(TAG, "PROVISION_CONFIRM: ECDH and separate HKDF keys derived");
+    // Session keys are volatile, non-exportable PSA objects.
+    // No transport operation is exposed by this firmware yet.
+    psa_set_key_type(&attr, PSA_KEY_TYPE_AES);
+    psa_set_key_bits(&attr, 256);
+    psa_set_key_lifetime(&attr, PSA_KEY_LIFETIME_VOLATILE);
+    psa_set_key_usage_flags(&attr, PSA_KEY_USAGE_DECRYPT);
+    psa_set_key_algorithm(&attr, PSA_ALG_GCM);
+    rc = psa_import_key(&attr, transport, sizeof(transport),
+                        &provision_session.transport_key);
+    if (rc != PSA_SUCCESS) goto cleanup;
+    psa_reset_key_attributes(&attr);
+
     psa_set_key_type(&attr, PSA_KEY_TYPE_HMAC);
     psa_set_key_bits(&attr, 256);
-    psa_set_key_usage_flags(&attr, PSA_KEY_USAGE_SIGN_MESSAGE);
+    psa_set_key_lifetime(&attr, PSA_KEY_LIFETIME_VOLATILE);
+    psa_set_key_usage_flags(&attr, PSA_KEY_USAGE_SIGN_MESSAGE |
+                                  PSA_KEY_USAGE_VERIFY_MESSAGE);
     psa_set_key_algorithm(&attr, PSA_ALG_HMAC(PSA_ALG_SHA_256));
-    rc = psa_import_key(&attr, confirm, sizeof(confirm), &mac_key);
+    rc = psa_import_key(&attr, confirm, sizeof(confirm),
+                        &provision_session.confirmation_key);
     if (rc != PSA_SUCCESS) goto cleanup;
     memcpy(proof_message, proof_context, sizeof(proof_context)-1);
     memcpy(proof_message + sizeof(proof_context)-1, hash, 32);
     memcpy(proof, server, 16);
-    rc = psa_mac_compute(mac_key, PSA_ALG_HMAC(PSA_ALG_SHA_256),
+    rc = psa_mac_compute(provision_session.confirmation_key, PSA_ALG_HMAC(PSA_ALG_SHA_256),
                          proof_message, sizeof(proof_message), proof+16, 32, &actual);
     if (rc != PSA_SUCCESS) goto cleanup;
     if (actual != 32) { rc = PSA_ERROR_DATA_INVALID; goto cleanup; }
@@ -1403,22 +1447,104 @@ psa_status_t citjs_crypto_provision_confirm(
 
 cleanup:
     psa_reset_key_attributes(&attr);
-    if (mac_key != 0) {
-        psa_status_t destroy_rc = psa_destroy_key(mac_key);
-        if (rc == PSA_SUCCESS) rc = destroy_rc;
-    }
     provision_wipe(secret, sizeof(secret));
     provision_wipe(transport, sizeof(transport));
     provision_wipe(confirm, sizeof(confirm));
-    psa_status_t clear_rc = provision_clear_locked();
-    if (rc == PSA_SUCCESS) rc = clear_rc;
+
+    // The ECDH private key is no longer needed, even on success.
+    if (rc == PSA_SUCCESS)
+        rc = provision_destroy_key(&provision_session.ecdh_key);
+
+    if (rc == PSA_SUCCESS &&
+        esp_timer_get_time() >= provision_session.deadline_us)
+        rc = PSA_ERROR_BAD_STATE;
+
     if (rc == PSA_SUCCESS) {
+        memcpy(provision_session.session_id, server, 16);
+        memcpy(provision_session.transcript_hash, hash, 32);
+        memset(provision_session.hello, 0, sizeof(provision_session.hello));
+        provision_session.phase = PROVISION_WAITING_SERVER_PROOF;
         *proof_length = CITJS_PROVISION_PROOF_SIZE;
-        ESP_LOGI(TAG, "PROVISION_CONFIRM: device proof generated; test keys discarded");
+        ESP_LOGI(TAG, "PROVISION_CONFIRM: device proof generated; awaiting server proof");
     } else {
+        (void)provision_clear_locked();
         provision_wipe(proof, CITJS_PROVISION_PROOF_SIZE);
         ESP_LOGE(TAG, "PROVISION_CONFIRM failed: %ld", (long)rc);
     }
+    xSemaphoreGive(provision_mutex);
+    return rc;
+}
+
+// Server proof: session_id[16] || HMAC(confirm, SERVER-PROOF context || hash).
+// Reply: session_id[16] || HMAC(confirm, FINISH-ACK context || hash).
+// The acknowledged exchange is still temporary and does not provision the device.
+psa_status_t citjs_crypto_provision_finish_auth(
+    const uint8_t *server_proof, size_t server_proof_length,
+    uint8_t *ack, size_t ack_capacity, size_t *ack_length)
+{
+    static const uint8_t server_context[] = "CITJS-PROVISION-SERVER-PROOF-V1";
+    static const uint8_t ack_context[] = "CITJS-PROVISION-FINISH-ACK-V1";
+    uint8_t server_message[sizeof(server_context)-1 + 32];
+    uint8_t ack_message[sizeof(ack_context)-1 + 32];
+    size_t actual = 0;
+    psa_status_t rc = PSA_ERROR_BAD_STATE;
+
+    if (!ack_length) return PSA_ERROR_INVALID_ARGUMENT;
+    *ack_length = 0;
+    if (!server_proof || server_proof_length != CITJS_PROVISION_PROOF_SIZE ||
+        !ack || ack_capacity < CITJS_PROVISION_PROOF_SIZE)
+        return PSA_ERROR_INVALID_ARGUMENT;
+
+    if (!provision_mutex || xSemaphoreTake(provision_mutex, portMAX_DELAY) != pdTRUE)
+        return PSA_ERROR_BAD_STATE;
+
+    if (provision_session.phase != PROVISION_WAITING_SERVER_PROOF ||
+        provision_session.confirmation_key == 0 ||
+        provision_session.transport_key == 0 ||
+        provision_session.deadline_us == 0 ||
+        esp_timer_get_time() >= provision_session.deadline_us)
+        goto failure;
+
+    if (memcmp(server_proof, provision_session.session_id, 16) != 0) {
+        rc = PSA_ERROR_INVALID_SIGNATURE;
+        goto failure;
+    }
+
+    memcpy(server_message, server_context, sizeof(server_context)-1);
+    memcpy(server_message + sizeof(server_context)-1,
+           provision_session.transcript_hash, 32);
+    rc = psa_mac_verify(provision_session.confirmation_key,
+                        PSA_ALG_HMAC(PSA_ALG_SHA_256),
+                        server_message, sizeof(server_message),
+                        server_proof + 16, 32);
+    if (rc != PSA_SUCCESS) goto failure;
+
+    memcpy(ack_message, ack_context, sizeof(ack_context)-1);
+    memcpy(ack_message + sizeof(ack_context)-1,
+           provision_session.transcript_hash, 32);
+    memcpy(ack, provision_session.session_id, 16);
+    rc = psa_mac_compute(provision_session.confirmation_key,
+                         PSA_ALG_HMAC(PSA_ALG_SHA_256),
+                         ack_message, sizeof(ack_message),
+                         ack + 16, 32, &actual);
+    if (rc != PSA_SUCCESS) goto failure;
+    if (actual != 32) { rc = PSA_ERROR_DATA_INVALID; goto failure; }
+    if (esp_timer_get_time() >= provision_session.deadline_us) {
+        rc = PSA_ERROR_BAD_STATE;
+        goto failure;
+    }
+
+    provision_session.phase = PROVISION_MUTUALLY_AUTHENTICATED;
+    *ack_length = CITJS_PROVISION_PROOF_SIZE;
+    ESP_LOGI(TAG, "PROVISION_FINISH_AUTH: server proof verified");
+    ESP_LOGI(TAG, "Provisioning session MUTUALLY_AUTHENTICATED (temporary)");
+    xSemaphoreGive(provision_mutex);
+    return PSA_SUCCESS;
+
+failure:
+    (void)provision_clear_locked();
+    provision_wipe(ack, CITJS_PROVISION_PROOF_SIZE);
+    ESP_LOGE(TAG, "PROVISION_FINISH_AUTH failed: %ld", (long)rc);
     xSemaphoreGive(provision_mutex);
     return rc;
 }

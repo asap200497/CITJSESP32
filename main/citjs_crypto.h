@@ -41,10 +41,17 @@ psa_status_t citjs_crypto_provision_begin(
 );
 
 // Verify the pinned server signature, derive keys, return session ID + HMAC.
-// One-shot lab confirmation: all temporary key material is cleared afterwards.
+// Retains volatile transport and confirmation keys until the original deadline.
 psa_status_t citjs_crypto_provision_confirm(
     const uint8_t *server, size_t server_length,
     uint8_t *proof, size_t proof_capacity, size_t *proof_length
+);
+
+// Verify server proof and return an authenticated 48-byte finish acknowledgement.
+// No operational keys are accepted or written.
+psa_status_t citjs_crypto_provision_finish_auth(
+    const uint8_t *server_proof, size_t server_proof_length,
+    uint8_t *ack, size_t ack_capacity, size_t *ack_length
 );
 
 // Safe to call before initialization or with no active session.
